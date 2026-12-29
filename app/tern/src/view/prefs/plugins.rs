@@ -338,14 +338,28 @@ fn install(app: &mut Tern) {
 /// differently, and installs the archive picked.
 #[cfg(target_os = "android")]
 fn install(app: &mut Tern) {
-	let dialog = OpenDialog { source: PickSource::Files, ..OpenDialog::default() };
+	let dialog = OpenDialog {
+		source: PickSource::Files,
+		max_bytes: Some(crate::plugins::cli::MAX_ARCHIVE_BYTES),
+		..OpenDialog::default()
+	};
 	app.system
-		.open_dialog_then(dialog, |app: &mut Tern, result| {
-			if let DialogResult::Open { blobs, .. } = result
-				&& let Some(blob) = blobs.into_iter().next()
-			{
-				start(app, move || crate::plugins::cli::install_archive(&blob.name, &blob.bytes));
-			}
+		.open_dialog_then(dialog, |app: &mut Tern, result| match result {
+			DialogResult::Open { blobs, .. } => {
+				if let Some(blob) = blobs.into_iter().next() {
+					start(app, move || crate::plugins::cli::install_archive(&blob.name, &blob.bytes));
+				}
+			},
+			DialogResult::OpenFailed(error) => {
+				stencil_kit::toast_level(
+					&mut app.ui,
+					stencil_kit::ToastLevel::Error,
+					&stencil_i18n::tr!("prefs.plugins.couldn_t_install_the_plugin"),
+					&error,
+				);
+				app.render();
+			},
+			_ => {},
 		});
 }
 

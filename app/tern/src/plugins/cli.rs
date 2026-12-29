@@ -41,6 +41,11 @@ const ARCHIVE_LIMITS: Limits = Limits {
 	..Limits::DEFAULT
 };
 
+/// Maximum size in bytes of an archive read by the Android document picker
+/// before [`install_archive`] inspects it.
+#[cfg(any(target_os = "android", test))]
+pub const MAX_ARCHIVE_BYTES: u64 = ARCHIVE_LIMITS.max_entry_size;
+
 /// A package `install` or `link` put in place.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Added {
@@ -297,7 +302,7 @@ pub fn install_archive(name: &str, bytes: &[u8]) -> io::Result<Added> {
 	let unpacked = Scratch(sibling(&plugins, "archive", "unpack"));
 	unpack(name, bytes, &unpacked.0)?;
 	let package = manifest::package(&unpacked.0).map_err(|why| not_a_plugin(name, why))?;
-	place(&plugins, &unpacked.0, package.manifest, None, true)
+	place(&plugins, &unpacked.0, package.manifest, name, None, true)
 }
 
 /// Writes the files of the package in archive `bytes` ([`install_archive`])
@@ -352,7 +357,8 @@ fn unpack(name: &str, bytes: &[u8], to: &Path) -> io::Result<()> {
 /// Installs the package in directory `from` as `<plugins>/<id>`, with
 /// `origin` recorded in the copy ([`install`]).
 fn put(plugins: &Path, from: &Path, origin: Option<&Origin>, force: bool) -> io::Result<Added> {
-	place(plugins, from, validate(from)?, origin, force)
+	let label = from.display().to_string();
+	place(plugins, from, validate(from)?, &label, origin, force)
 }
 
 /// [`put`] for a package whose `manifest` was read already.
@@ -360,6 +366,7 @@ fn place(
 	plugins: &Path,
 	from: &Path,
 	manifest: Manifest,
+	source_label: &str,
 	origin: Option<&Origin>,
 	force: bool,
 ) -> io::Result<Added> {
@@ -386,15 +393,25 @@ fn place(
 		));
 	}
 	let dest_exists = fs::symlink_metadata(&dest).is_ok();
-	let dest_is_found = found
-		.as_deref()
-		.is_some_and(|dir| same_entry(dir, &dest));
+	let dest_is_found = found.as_deref().is_some_and(|dir| same_entry(dir, &dest));
 	if dest_exists && !dest_is_found {
 		return Err(io::Error::new(
 			io::ErrorKind::AlreadyExists,
 			stencil_i18n::tr!(
 				"cli.plugins_cli.path_not_plugin",
 				at = stencil_i18n::Arg::display(&dest.display()),
+				id = stencil_i18n::Arg::display(&id),
+			),
+		));
+	}
+	if let Some(dir) = found.as_deref()
+		&& is_symlink(dir)
+	{
+		return Err(io::Error::new(
+			io::ErrorKind::AlreadyExists,
+			stencil_i18n::tr!(
+				"cli.plugins_cli.path_not_plugin",
+				at = stencil_i18n::Arg::display(&dir.display()),
 				id = stencil_i18n::Arg::display(&id),
 			),
 		));
@@ -413,6 +430,16 @@ fn place(
 	let staging = Scratch(sibling(plugins, &id, "new"));
 	remove_any(&staging.0).or_else(absent)?;
 	copy(from, &staging.0)?;
+	// Validate the staged copy after `copy` strips `.git` and
+	// `.tern-origin.json` so a manifest referencing excluded files cannot
+	// replace a working plugin.
+	let staged = manifest::package(&staging.0).map_err(|why| not_a_plugin(source_label, why))?;
+	if staged.manifest.id != id {
+		return Err(not_a_plugin(
+			source_label,
+			format!("staged id `{}` differs from `{id}`", staged.manifest.id),
+		));
+	}
 	if let Some(origin) = origin {
 		let text = serde_json::to_vec_pretty(origin).map_err(io::Error::other)?;
 		fs::write(staging.0.join(ORIGIN), text)?;
@@ -423,24 +450,26 @@ fn place(
 	}
 	Ok(Added {
 		id,
-		version: manifest.version,
+		version: staged.manifest.version,
 		dir: dest,
 		commit: origin.map(|o| o.commit.clone()),
 		warning: None,
 	})
 }
 
-/// Whether `a` and `b` name the same directory entry, including two case
-/// spellings of one folder on a case-insensitive filesystem.
+/// Whether `path` itself is a symbolic link.
+fn is_symlink(path: &Path) -> bool {
+	fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Whether `a` and `b` name the same non-symlink directory entry, including two
+/// case spellings of one folder on a case-insensitive filesystem.
 fn same_entry(a: &Path, b: &Path) -> bool {
+	if is_symlink(a) || is_symlink(b) {
+		return false;
+	}
 	if a == b {
 		return true;
-	}
-	let is_link = |p: &Path| {
-		fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink())
-	};
-	if is_link(a) || is_link(b) {
-		return false;
 	}
 	dunce::canonicalize(a)
 		.ok()
@@ -1279,6 +1308,64 @@ mod tests {
 		assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
 		assert!(plugins.join("z.path").is_file());
 		assert!(linked_target.join("plugin.toml").is_file());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn archive_replacement_never_replaces_directory_symlinks() {
+		let (tmp, plugins) = archive_dir();
+		fs::create_dir_all(&plugins).unwrap();
+		let target = tmp.path().join("external-x");
+		write_package(&target, "x");
+		let dest = plugins.join("x");
+		std::os::unix::fs::symlink(&target, &dest).unwrap();
+
+		let x_manifest = window_manifest("x", "2");
+		let x_archive = zip(&[("plugin.toml", &x_manifest), ("src/window.luau", "-- x2")]);
+		let err = install_archive("x.zip", &x_archive).expect_err("directory symlink at dest");
+		assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+		assert!(
+			fs::symlink_metadata(&dest)
+				.unwrap()
+				.file_type()
+				.is_symlink()
+		);
+		assert!(target.join("plugin.toml").is_file());
+
+		// A directory symlink under another name pointing to a package with the
+		// same id must also be refused rather than removed during replacement.
+		fs::remove_file(&dest).unwrap();
+		let alt_link = plugins.join("x-link");
+		std::os::unix::fs::symlink(&target, &alt_link).unwrap();
+		let err = install_archive("x.zip", &x_archive).expect_err("directory symlink under alt name");
+		assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+		assert!(
+			fs::symlink_metadata(&alt_link)
+				.unwrap()
+				.file_type()
+				.is_symlink()
+		);
+		assert!(!dest.exists());
+	}
+
+	#[test]
+	fn archive_validates_staged_tree_after_stripping_git_dir() {
+		let (_tmp, plugins) = archive_dir();
+		let good_manifest = window_manifest("x", "1");
+		let good = zip(&[("plugin.toml", &good_manifest), ("src/window.luau", "-- good")]);
+		install_archive("good.zip", &good).unwrap();
+
+		let bad_manifest =
+			"schema = 1\nid = \"x\"\nname = \"x\"\nversion = \"2\"\nwindow = \".git/window.luau\"\n";
+		let bad = zip(&[("plugin.toml", bad_manifest), (".git/window.luau", "-- hidden")]);
+		let err = install_archive("bad.zip", &bad).expect_err("entry under .git must fail");
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+		assert!(err.to_string().contains("bad.zip"), "{err}");
+		assert_eq!(
+			fs::read_to_string(plugins.join("x/src/window.luau")).unwrap(),
+			"-- good",
+			"working plugin must stay intact"
+		);
 	}
 
 	#[test]

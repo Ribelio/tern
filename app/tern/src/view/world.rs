@@ -2377,7 +2377,9 @@ pub fn fonts_folder() -> Option<std::path::PathBuf> {
 }
 
 /// Makes the folders a phone's user puts fonts, themes and syntaxes in, so
-/// a file manager or a computer over USB shows them.
+/// a file manager or a computer over USB shows them, and moves any existing
+/// Android themes or syntaxes out of the old private folder without
+/// overwriting newer files.
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn make_user_folders() {
 	let folders = [fonts_folder(), crate::themes::folder(), crate::syntaxes::folder()];
@@ -2386,6 +2388,77 @@ fn make_user_folders() {
 			tracing::warn!(error = %error, dir = %dir.display(), "cannot make a user folder");
 		}
 	}
+	#[cfg(target_os = "android")]
+	if let Some(private_docs) = stencil_os::user::home().map(|home| home.join("Documents")) {
+		for (name, target) in
+			[("Themes", crate::themes::folder()), ("Syntaxes", crate::syntaxes::folder())]
+		{
+			if let Some(to) = target {
+				migrate_folder(&private_docs.join(name), &to);
+			}
+		}
+	}
+}
+
+/// Moves entries from `from` into `to` without overwriting anything already in
+/// `to`, falling back to a copy-and-remove across filesystems.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn migrate_folder(from: &Path, to: &Path) {
+	if from == to || !from.is_dir() {
+		return;
+	}
+	if let Err(error) = std::fs::create_dir_all(to) {
+		tracing::warn!(error = %error, dir = %to.display(), "cannot prepare migration target");
+		return;
+	}
+	let Ok(entries) = std::fs::read_dir(from) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let src = entry.path();
+		let dst = to.join(entry.file_name());
+		if std::fs::symlink_metadata(&dst).is_ok() {
+			continue;
+		}
+		if std::fs::rename(&src, &dst).is_ok() {
+			continue;
+		}
+		let copied = if src.is_dir() {
+			copy_dir_no_overwrite(&src, &dst).and_then(|()| std::fs::remove_dir_all(&src))
+		} else {
+			std::fs::copy(&src, &dst)
+				.map(|_| ())
+				.and_then(|()| std::fs::remove_file(&src))
+		};
+		if let Err(error) = copied {
+			tracing::warn!(
+				error = %error,
+				from = %src.display(),
+				to = %dst.display(),
+				"cannot migrate user customization"
+			);
+		}
+	}
+}
+
+/// Copies directory `from` into `to` without overwriting existing files.
+#[cfg(any(target_os = "android", test))]
+fn copy_dir_no_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+	std::fs::create_dir_all(to)?;
+	for entry in std::fs::read_dir(from)? {
+		let entry = entry?;
+		let src = entry.path();
+		let dst = to.join(entry.file_name());
+		if std::fs::symlink_metadata(&dst).is_ok() {
+			continue;
+		}
+		if src.is_dir() {
+			copy_dir_no_overwrite(&src, &dst)?;
+		} else {
+			std::fs::copy(&src, &dst)?;
+		}
+	}
+	Ok(())
 }
 
 /// Registers the font files of [`fonts_folder`] for this process: an app

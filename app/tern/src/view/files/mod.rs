@@ -1805,10 +1805,7 @@ pub fn open_dir(app: &mut Tern, dir: &FileRef) {
 			.root()
 			.and_then(|r| filetree::under_root(r, dir.host, &dir.path));
 		if under.is_none() {
-			filetree::pin(
-				&mut app.session,
-				Some(RootKey { host: dir.host, path: dir.path.clone() }),
-			);
+			filetree::pin(&mut app.session, Some(RootKey { host: dir.host, path: dir.path.clone() }));
 		}
 		phone::open_at(app, dir.host, &dir.path);
 		return;
