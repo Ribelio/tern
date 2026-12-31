@@ -5,8 +5,7 @@
 //! Off unless background profiling is on and both the endpoint
 //! ([`crate::settings::Settings::profile_digest_url`]) and its token (in the
 //! secret store under [`TOKEN_ACCOUNT`]) are set. The token counts only for
-//! the endpoint it was entered for ([`bind`]): plugins and programs can edit
-//! `settings.json`, and must not redirect it. The scheduler asks after a
+//! the endpoint it was entered for ([`secret`]). The scheduler asks after a
 //! window; `perf.db` decides who sends and when
 //! ([`super::store::Store::claim_digest`]), so any number of windows and
 //! processes send one digest. The report is `tern perf`'s in English, without
@@ -18,6 +17,7 @@ use serde::Serialize;
 use url::Url;
 
 use super::{report, store::Store};
+use crate::settings::secret;
 
 /// Secret-store account (`stencil_secrets::secrets()`) holding the
 /// endpoint's bearer token.
@@ -53,35 +53,13 @@ pub fn endpoint(text: &str) -> Option<Url> {
 		.filter(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-/// What the secret store keeps: `token` with the `endpoint` it was entered
-/// for.
-pub fn bind(endpoint: &Url, token: &str) -> String {
-	format!("{endpoint}\n{token}")
-}
-
-/// The endpoint and the token [`bind`] put together.
-pub fn unbind(saved: &[u8]) -> Option<(&str, &str)> {
-	std::str::from_utf8(saved).ok()?.split_once('\n')
-}
-
 /// The token saved for `endpoint`, `None` when there is none, it was entered
 /// for another endpoint, or the store fails. May block on the keychain.
 pub fn token(endpoint: &Url) -> Option<String> {
-	match stencil_secrets::secrets().get(TOKEN_ACCOUNT) {
-		Ok(saved) => {
-			let saved = saved?;
-			let (to, token) = unbind(&saved)?;
-			if to != endpoint.as_str() {
-				tracing::warn!("the profile digest token was entered for another endpoint");
-				return None;
-			}
-			Some(token.to_owned())
-		},
-		Err(error) => {
-			tracing::warn!(%error, "cannot read the profile digest token");
-			None
-		},
-	}
+	secret::get(TOKEN_ACCOUNT, endpoint.as_str()).unwrap_or_else(|error| {
+		tracing::warn!(%error, "cannot read the profile digest token");
+		None
+	})
 }
 
 /// Sends the digest due at `now` (epoch ms), if any. `token` is asked only
@@ -110,12 +88,12 @@ pub fn send(
 		id:     &id,
 		app:    "tern",
 		build:  &build,
-		target: crate::update::target(),
+		target: crate::service::target(),
 		since:  digest.since,
 		until:  digest.until,
 		report: &digest.report,
 	});
-	if crate::crash::keep(status) {
+	if crate::service::keep(status) {
 		// Still pending: a later try sends it under the same id.
 		return Ok(());
 	}
@@ -124,7 +102,7 @@ pub fn send(
 
 /// Posts `body`: the endpoint's status, `None` when it was not reached.
 fn post(endpoint: &Url, token: &str, body: &Body<'_>) -> Option<u16> {
-	let agent = crate::account::http_agent(Some(TIMEOUT));
+	let agent = crate::service::http_agent(Some(TIMEOUT));
 	let answer = agent
 		.post(endpoint.as_str())
 		.header("Authorization", &format!("Bearer {token}"))
@@ -396,7 +374,7 @@ mod tests {
 	fn a_token_goes_only_to_the_endpoint_it_was_entered_for() {
 		let entered = endpoint("https://example.com/intake/a/b").unwrap();
 		stencil_secrets::secrets()
-			.set(TOKEN_ACCOUNT, bind(&entered, "s3cret").as_bytes())
+			.set(TOKEN_ACCOUNT, secret::bind(entered.as_str(), "s3cret").as_bytes())
 			.unwrap();
 		assert_eq!(token(&entered).as_deref(), Some("s3cret"));
 		for changed in ["https://evil.example/intake/a/b", "https://example.com/intake/a/c"] {

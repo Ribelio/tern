@@ -19,7 +19,7 @@ use objc2_metal::{
 	MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
 	MTLCommandQueue, MTLCompareFunction, MTLCounterSamplingPoint, MTLCounterSet,
 	MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
-	MTLOrigin, MTLResourceOptions, MTLSize,
+	MTLOrigin, MTLPurgeableState, MTLResource, MTLResourceOptions, MTLSize,
 };
 use parking_lot::{Condvar, Mutex};
 use stencil_thread::PriorityMutex;
@@ -96,8 +96,15 @@ pub(super) struct Hardware {
 	pub(super) cpu_textures: bool,
 	/// The work of every lane that a CPU write in place could race.
 	pub(super) quiet:        Arc<Quiet>,
-	/// The MSL version shaders are written in and compiled with.
-	pub(super) msl:          MTLLanguageVersion,
+	/// The MSL version shaders are written in and compiled with. Stored
+	/// atomically so a stale disk-cached version can be invalidated and
+	/// re-probed once if Metal rejects it.
+	msl:                     AtomicUsize,
+	/// Whether [`Self::msl`] came from the disk cache without probing the
+	/// live compiler yet.
+	msl_from_cache:          AtomicBool,
+	/// Serializes one-shot MSL re-probing after a compiler rejection.
+	msl_reprobe:             Mutex<()>,
 	pub(super) faults:       Arc<Faults>,
 	failures:                AtomicU64,
 	hangs:                   AtomicU64,
@@ -312,16 +319,21 @@ impl Device {
 		autoreleasepool(|_| resources::iosurface_texture(&self.shared, label, surface, size))
 	}
 
-	/// The serial of the last command buffer committed: the order they were
-	/// committed in, from 1 (0: none yet).
-	pub(in crate::gpu) fn committed(&self) -> u64 {
-		self.shared.flight.committed()
+	/// Lets the system take `texture`'s memory whenever it runs short
+	/// (`volatile`: it no longer counts toward the process's footprint), or
+	/// keeps it from then on. Whether its texels are still there.
+	pub(in crate::gpu) fn set_volatile(texture: &Texture, volatile: bool) -> bool {
+		let state = if volatile {
+			MTLPurgeableState::Volatile
+		} else {
+			MTLPurgeableState::NonVolatile
+		};
+		texture.raw().setPurgeableState(state) != MTLPurgeableState::Empty
 	}
 
-	/// The highest serial ([`Self::committed`]) up to which every command
-	/// buffer completed.
-	pub(in crate::gpu) fn completed(&self) -> u64 {
-		self.shared.flight.completed()
+	#[cfg(test)]
+	pub(in crate::gpu) fn purge(texture: &Texture) {
+		texture.raw().setPurgeableState(MTLPurgeableState::Empty);
 	}
 
 	fn queue(
@@ -384,7 +396,7 @@ impl Device {
 			// one is lost. Its buffers stay coherent.
 			let cpu_textures =
 				memoryless && !cfg!(target_abi = "sim") && !name.contains("Paravirtual");
-			let msl = pipeline::newest_msl(&raw);
+			let (msl, msl_from_cache) = pipeline::newest_msl(&raw);
 			let archive = Archive::open(&raw, msl);
 			let samples = [2, 4, 8]
 				.into_iter()
@@ -438,7 +450,9 @@ impl Device {
 				memoryless,
 				cpu_textures,
 				quiet: Arc::default(),
-				msl,
+				msl: AtomicUsize::new(msl.0),
+				msl_from_cache: AtomicBool::new(msl_from_cache),
+				msl_reprobe: Mutex::new(()),
 				faults,
 				failures: AtomicU64::new(0),
 				hangs: AtomicU64::new(0),
@@ -451,6 +465,38 @@ impl Device {
 			});
 			Ok(Self::on_queue(hardware, queue))
 		})
+	}
+}
+
+impl Hardware {
+	/// Current MSL language version used for shader translation and
+	/// compilation.
+	pub(super) fn msl(&self) -> MTLLanguageVersion {
+		MTLLanguageVersion(self.msl.load(Ordering::Acquire))
+	}
+
+	/// Invalidates a disk-cached MSL version and re-probes the live compiler
+	/// once when a shader compiled with `attempted` is rejected (e.g. a
+	/// root-patched Mac whose driver/compiler changed without changing the OS
+	/// build string or GPU name). Returns `true` if the active MSL version
+	/// changed and callers should retry with [`Self::msl`].
+	pub(super) fn reprobe_msl(&self, attempted: MTLLanguageVersion) -> bool {
+		if self.msl() != attempted {
+			return true;
+		}
+		if !self.msl_from_cache.load(Ordering::Acquire) {
+			return false;
+		}
+		let _guard = self.msl_reprobe.lock();
+		if self.msl() != attempted {
+			return true;
+		}
+		if !self.msl_from_cache.swap(false, Ordering::AcqRel) {
+			return false;
+		}
+		let reprobed = pipeline::reprobe_msl(&self.raw);
+		self.msl.store(reprobed.0, Ordering::Release);
+		reprobed != attempted
 	}
 }
 
@@ -857,6 +903,14 @@ impl backend::Device<Metal> for Device {
 		autoreleasepool(|_| Stopwatch::new(&self.shared, set, laps))
 			.map_err(|error| self.shared.faults.raise(error))
 			.ok()
+	}
+
+	fn committed(&self) -> u64 {
+		self.shared.flight.committed()
+	}
+
+	fn completed(&self) -> u64 {
+		self.shared.flight.completed()
 	}
 
 	fn wait(&self) {

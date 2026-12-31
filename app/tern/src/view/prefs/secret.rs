@@ -1,6 +1,8 @@
 //! A secret's row: a password field that only writes to the secret store
 //! ([`stencil_secrets`]), never `settings.json`. The row shows whether one is
-//! saved, never the secret itself, and offers to clear it.
+//! saved, never the secret itself, and offers to clear it. A secret is tied
+//! to the address it goes to ([`bound`]): there is no row before there is an
+//! address, and a changed address asks for the secret again.
 
 use std::borrow::Cow;
 
@@ -11,7 +13,7 @@ use stencil_ui::{Document, Event, Key, NodeId, Tag, ui};
 use super::TernPrefsModel;
 use crate::{
 	background_profile::digest,
-	settings::Settings,
+	settings::{Settings, secret as bound},
 	view::{Tern, defer, keymap::chord_label},
 };
 
@@ -74,41 +76,12 @@ impl Secret {
 		}
 	}
 
-	/// What the store keeps for `typed` under `settings`, `None` for a
-	/// digest token without an endpoint to tie it to.
-	fn stored(self, typed: String, settings: &Settings) -> Option<String> {
+	/// The address it goes to under `settings`, `None` when they name none.
+	fn address(self, settings: &Settings) -> Option<String> {
 		match self {
 			#[cfg(cloud)]
-			Self::ApiKey => Some(typed),
-			Self::DigestToken => {
-				digest::endpoint(&settings.profile_digest_url).map(|to| digest::bind(&to, &typed))
-			},
-		}
-	}
-
-	/// What `stored` holds.
-	fn held(self, stored: Option<&[u8]>) -> Held {
-		match self {
-			#[cfg(cloud)]
-			Self::ApiKey => stored.map_or(Held::Nothing, |_| Held::Key),
-			Self::DigestToken => stored
-				.and_then(digest::unbind)
-				.map_or(Held::Nothing, |(to, _)| Held::Token(to.to_owned())),
-		}
-	}
-}
-
-impl Held {
-	/// Whether it is of use under `settings`: a digest token is, for the
-	/// endpoint they name.
-	fn serves(&self, settings: &Settings) -> bool {
-		match self {
-			Self::Nothing => false,
-			#[cfg(cloud)]
-			Self::Key => true,
-			Self::Token(to) => {
-				digest::endpoint(&settings.profile_digest_url).is_some_and(|url| url.as_str() == to)
-			},
+			Self::ApiKey => settings.cloud.self_hosted.api(),
+			Self::DigestToken => digest::endpoint(&settings.profile_digest_url).map(String::from),
 		}
 	}
 }
@@ -116,13 +89,19 @@ impl Held {
 /// What the store holds of a secret.
 #[derive(Clone)]
 enum Held {
-	/// None is saved.
+	/// None is saved, or one tied to no address, which is of no use.
 	Nothing,
-	/// An API key.
-	#[cfg(cloud)]
-	Key,
-	/// A digest token, and the endpoint it was entered for.
-	Token(String),
+	/// One is, for this address.
+	For(String),
+}
+
+impl Held {
+	/// What `saved`, as the store has it, holds.
+	fn of(saved: Option<&[u8]>) -> Self {
+		saved
+			.and_then(bound::unbind)
+			.map_or(Self::Nothing, |(to, _)| Self::For(to.to_owned()))
+	}
 }
 
 /// What a row shows of its secret.
@@ -164,14 +143,15 @@ impl Secrets {
 enum Op {
 	/// See whether one is saved.
 	Read,
-	/// Save this one, as [`Secret::stored`] spells it.
+	/// Save this one, as [`bound::bind`] spells it.
 	Store(String),
 	/// Delete it.
 	Clear,
 }
 
-/// Appends `secret`'s row to section `sec`. Whether one is saved is read
-/// once, off the UI thread: the keychain may block.
+/// Appends `secret`'s row to section `sec`, once the settings name the
+/// address it goes to. Whether one is saved is read once, off the UI thread:
+/// the keychain may block.
 pub(super) fn row(
 	doc: &mut Document,
 	prefs: kit::Prefs,
@@ -179,8 +159,14 @@ pub(super) fn row(
 	sec: NodeId,
 	secret: Secret,
 ) {
+	let Some(address) = secret.address(&model.settings) else {
+		return;
+	};
 	let Status { held, busy } = &model.secrets[secret as usize];
-	let (saved, busy) = (held.as_ref().map(|held| held.serves(&model.settings)), *busy);
+	let busy = *busy;
+	let saved = held
+		.as_ref()
+		.map(|held| matches!(held, Held::For(to) if *to == address));
 	if saved.is_none() && !busy {
 		defer(doc, move |app| run(app, secret, Op::Read));
 	}
@@ -215,7 +201,9 @@ pub(super) fn row(
 					if m.secrets[secret as usize].busy {
 						return None;
 					}
-					secret.stored(typed, &m.settings)
+					secret
+						.address(&m.settings)
+						.map(|to| bound::bind(&to, &typed))
 				});
 				let Some(stored) = stored else {
 					return;
@@ -248,10 +236,10 @@ fn run(app: &mut Tern, secret: Secret, op: Op) {
 	let spawned =
 		stencil_thread::Builder::new("tern-secret", stencil_thread::Qos::User).spawn(move || {
 			let result = match op {
-				Op::Read => secrets.get(account).map(|s| secret.held(s.as_deref())),
+				Op::Read => secrets.get(account).map(|s| Held::of(s.as_deref())),
 				Op::Store(stored) => secrets
 					.set(account, stored.as_bytes())
-					.map(|()| secret.held(Some(stored.as_bytes()))),
+					.map(|()| Held::of(Some(stored.as_bytes()))),
 				Op::Clear => secrets.delete(account).map(|_| Held::Nothing),
 			};
 			let _ = tx.send(result.map_err(|e| e.to_string()));
